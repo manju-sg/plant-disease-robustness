@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import re
+from io import BytesIO
 from pathlib import Path
 
+import numpy as np
 import streamlit as st
 import torch
 from PIL import Image
@@ -61,7 +63,7 @@ CLASS_DESCRIPTIONS = {
 
 
 st.set_page_config(
-    page_title="PlantGuard | Plant Disease Detection",
+    page_title="PlantGuard | Plant Disease Classification",
     page_icon="🌿",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -104,6 +106,11 @@ st.markdown(
     .info-card { background: #ffffff; border: 1px solid #e3ebe5; border-radius: 14px;
                  padding: 1rem 1.1rem; color: #44574b; }
     .confidence-note { color: #65756b; font-size: 0.83rem; margin-top: 0.55rem; }
+    .explain-card { background: linear-gradient(135deg, #f6f2ff, #ffffff);
+                    border: 1px solid #ded4f4; border-radius: 16px; padding: 1rem 1.15rem;
+                    color: #4a4260; }
+    .explain-title { color: #463a68; font-size: 1.1rem; font-weight: 750; }
+    .heatmap-note { color: #6c6680; font-size: 0.84rem; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -180,11 +187,79 @@ def predict(image: Image.Image, model, checkpoint, class_names, device):
     return [(class_names[i], float(v)) for v, i in zip(values.cpu(), indices.cpu())]
 
 
+def gradcam_target_layer(model, model_name):
+    if model_name == "resnet18":
+        return model.layer4[-1]
+    if model_name == "mobilenet_v3_small":
+        return model.features[-1]
+    if model_name == "efficientnet_b0":
+        return model.features[-1]
+    raise ValueError(f"Grad-CAM is not configured for {model_name}.")
+
+
+def generate_gradcam(image: Image.Image, model, checkpoint, class_index: int, device):
+    """Return a Grad-CAM overlay and heatmap for the selected class."""
+    transform = transforms.Compose(
+        [
+            transforms.Resize((checkpoint["image_size"], checkpoint["image_size"])),
+            transforms.ToTensor(),
+            transforms.Normalize(checkpoint["mean"], checkpoint["std"]),
+        ]
+    )
+    original = image.convert("RGB")
+    tensor = transform(original).unsqueeze(0).to(device)
+    layer = gradcam_target_layer(model, checkpoint["model"])
+    activations = []
+    gradients = []
+
+    def forward_hook(_, __, output):
+        activations.append(output)
+
+    def backward_hook(_, __, grad_output):
+        gradients.append(grad_output[0])
+
+    forward_handle = layer.register_forward_hook(forward_hook)
+    backward_handle = layer.register_full_backward_hook(backward_hook)
+    try:
+        model.zero_grad(set_to_none=True)
+        with torch.enable_grad():
+            logits = model(tensor)
+            logits[0, class_index].backward()
+        weights = gradients[0].mean(dim=(2, 3), keepdim=True)
+        cam = torch.relu((weights * activations[0]).sum(dim=1, keepdim=True))
+        cam = torch.nn.functional.interpolate(
+            cam,
+            size=original.size[::-1],
+            mode="bilinear",
+            align_corners=False,
+        )[0, 0]
+        cam = cam.detach().cpu().numpy()
+    finally:
+        forward_handle.remove()
+        backward_handle.remove()
+        model.zero_grad(set_to_none=True)
+
+    cam = (cam - cam.min()) / (cam.max() - cam.min() + 1e-8)
+    heat = np.zeros((*cam.shape, 3), dtype=np.uint8)
+    heat[..., 0] = (255 * cam).astype(np.uint8)
+    heat[..., 1] = (255 * (1 - np.abs(cam - 0.5) * 2)).astype(np.uint8)
+    heat[..., 2] = (255 * (1 - cam)).astype(np.uint8)
+    heat_image = Image.fromarray(heat, mode="RGB")
+    overlay = Image.blend(original, heat_image, alpha=0.42)
+    return overlay, heat_image
+
+
+def image_bytes(image: Image.Image, image_format: str = "PNG") -> bytes:
+    buffer = BytesIO()
+    image.save(buffer, format=image_format)
+    return buffer.getvalue()
+
+
 st.markdown(
     '<div class="hero">'
     '<div class="hero-kicker">Intelligent leaf analysis</div>'
     '<div class="hero-title">🌿 PlantGuard</div>'
-    '<div class="hero-subtitle">Robust plant disease detection under real-world conditions. '
+    '<div class="hero-subtitle">Robust plant disease classification under real-world conditions. '
     'Upload a leaf image and receive an interpretable prediction in seconds.</div>'
     '<div class="hero-pills"><span class="hero-pill">39 supported classes</span>'
     '<span class="hero-pill">Robust ResNet-18</span><span class="hero-pill">GPU accelerated</span></div>'
@@ -295,6 +370,15 @@ else:
     results = predict(image, model, checkpoint, class_names, device)
     top_raw_class, top_probability = results[0]
     top_display_class = format_class_name(top_raw_class)
+    top_class_index = class_names.index(top_raw_class)
+    with st.spinner("Generating Grad-CAM explanation…"):
+        gradcam_overlay, gradcam_heatmap = generate_gradcam(
+            image,
+            model,
+            checkpoint,
+            top_class_index,
+            device,
+        )
 
     st.divider()
     image_col, result_col = st.columns([1, 1], gap="large")
@@ -322,11 +406,41 @@ else:
             )
 
         if top_raw_class == "Background_without_leaves":
-            st.warning("The model detected mostly background or no visible leaf. Try a closer image.")
+            st.warning("The model classified this image as mostly background or no visible leaf. Try a closer image.")
         elif top_probability < 0.60:
             st.warning("Low confidence: treat this result as uncertain and try another image.")
         else:
             st.success("The model has a relatively confident prediction.")
+
+    st.divider()
+    st.markdown('<div class="section-title">Model attention explanation</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="section-caption">Grad-CAM highlights image regions that most influenced the predicted class. '
+        'Warm colours indicate stronger contribution; it is an explanation aid, not a disease boundary.</div>',
+        unsafe_allow_html=True,
+    )
+    cam_original, cam_overlay = st.columns(2, gap="large")
+    with cam_original:
+        with st.container(border=True):
+            st.markdown("**Original image**")
+            st.image(image, use_container_width=True)
+    with cam_overlay:
+        with st.container(border=True):
+            st.markdown(f"**Grad-CAM for {top_display_class}**")
+            st.image(gradcam_overlay, use_container_width=True)
+            st.download_button(
+                "Download Grad-CAM overlay",
+                data=image_bytes(gradcam_overlay),
+                file_name="plantguard_gradcam.png",
+                mime="image/png",
+                use_container_width=True,
+            )
+    st.markdown(
+        '<div class="explain-card"><div class="explain-title">How to read this result</div>'
+        '<div class="heatmap-note">If the highlighted area covers the leaf symptoms, the model is using relevant visual evidence. '
+        'If it focuses on the background or image border, the prediction may be affected by a shortcut and should be treated cautiously.</div></div>',
+        unsafe_allow_html=True,
+    )
 
     st.divider()
     st.markdown('<div class="section-title">Top alternative predictions</div>', unsafe_allow_html=True)
@@ -348,5 +462,5 @@ else:
 
 st.divider()
 st.caption(
-    "PlantGuard · Robust Plant Disease Detection · Academic demonstration"
+    "PlantGuard · Robust Plant Disease Classification · Academic demonstration"
 )
